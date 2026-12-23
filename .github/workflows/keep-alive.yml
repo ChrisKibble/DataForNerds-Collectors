@@ -1,0 +1,64 @@
+name: Keep Alive
+
+# GitHub disables scheduled workflows in a public repository after 60 days
+# without repository activity. The collectors publish to R2 and never commit
+# here, so a quiet stretch stops them silently: nothing runs, so nothing fails
+# and no collector-failure issue is opened. (This happened on 2026-12-11.)
+#
+# Calling the "enable a workflow" API restarts that 60-day clock, including for
+# a workflow that is already enabled. This workflow does that once a week for
+# every workflow in the repository, itself included, so a few failed weeks in a
+# row still leave plenty of margin.
+#
+# Workflows that someone disabled by hand (disabled_manually) are left alone.
+
+on:
+  schedule:
+    - cron: '20 5 * * 1'
+  workflow_dispatch:
+
+permissions:
+  actions: write
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  keep-alive:
+    name: Re-enable workflows
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Re-enable workflows
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          # Call the API directly: `gh workflow enable` only looks among
+          # disabled workflows and errors on one that is already active.
+          workflows=$(gh api "repos/$REPO/actions/workflows" --paginate \
+            --jq '.workflows[] | [.id, .state, .name] | @tsv')
+
+          if [ -z "$workflows" ]; then
+            echo "::error::No workflows were returned for $REPO."
+            exit 1
+          fi
+
+          failed=0
+          while IFS=$'\t' read -r id state name; do
+            if [ "$state" = "disabled_manually" ]; then
+              echo "Skipping '$name' (disabled manually)."
+              continue
+            fi
+            if gh api -X PUT "repos/$REPO/actions/workflows/$id/enable" --silent; then
+              echo "Enabled '$name' (was $state)."
+            else
+              echo "::error::Could not enable '$name' (id $id)."
+              failed=1
+            fi
+          done <<< "$workflows"
+
+          exit $failed
